@@ -1,12 +1,12 @@
 ﻿import argparse
+import asyncio
 import logging
 import os
 import sqlite3
-import time
 from datetime import datetime
 
 import pandas as pd
-from playwright.sync_api import sync_playwright
+from playwright.async_api import async_playwright
 
 OUTPUT_DIR = "output"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -59,25 +59,35 @@ def match_keywords(text, keywords):
     return [kw for kw in keywords if kw in lower_text]
 
 
-def scrape_company(page, company, url, keywords, retries=2):
+async def block_heavy_resources(route):
+    if route.request.resource_type in ("image", "media", "font", "stylesheet"):
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+async def scrape_company(sem, context, company, url, keywords):
     found = []
-    for attempt in range(1, retries + 1):
+    async with sem:
+        page = await context.new_page()
+        await page.route("**/*", block_heavy_resources)
         try:
-            logging.info(f"Checking {company} (attempt {attempt}/{retries}): {url}")
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(2000)
+            logging.info(f"Checking {company}: {url}")
+            await page.goto(url, wait_until="domcontentloaded", timeout=12000)
+            await page.wait_for_timeout(1000)
 
-            links = page.locator("a[href]").all()
-            for link in links:
-                title = (link.inner_text() or "").strip()
-                href = link.get_attribute("href") or ""
+            links = await page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
+                    title: (a.innerText || '').trim(),
+                    href: a.href || ''
+                }))"""
+            )
 
+            for item in links:
+                title = item["title"]
+                href = item["href"]
                 if not title or len(title) < 4 or not href:
                     continue
-
-                if href.startswith("/"):
-                    base = "/".join(url.split("/")[:3])
-                    href = base + href
 
                 matched = match_keywords(title, keywords)
                 if matched:
@@ -90,31 +100,29 @@ def scrape_company(page, company, url, keywords, retries=2):
                             "first_seen": datetime.now().strftime("%Y-%m-%d %H:%M"),
                         }
                     )
-            return found
         except Exception as e:
-            logging.warning(f"Attempt {attempt} failed for {company}: {e}")
-            if attempt < retries:
-                time.sleep(2)
-            else:
-                logging.error(f"Giving up on {company} ({url})")
+            logging.warning(f"Skipped {company} ({url}): {str(e).splitlines()[0]}")
+        finally:
+            await page.close()
     return found
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Monitor company career portals for new job listings.")
-    parser.add_argument("--companies", default="companies.csv", help="Path to CSV with company,url,platform columns")
-    parser.add_argument("--skills", default=",".join(DEFAULT_KEYWORDS), help="Comma-separated keywords to match")
-    parser.add_argument("--headed", action="store_true", help="Run browser visibly instead of headless")
-    parser.add_argument("--reset-db", action="store_true", help="Clear seen_jobs.db before scanning")
+    parser = argparse.ArgumentParser(description="Fast async career portal monitor.")
+    parser.add_argument("--companies", default="companies.csv", help="Path to CSV file")
+    parser.add_argument("--skills", default=",".join(DEFAULT_KEYWORDS), help="Comma-separated keywords")
+    parser.add_argument("--headed", action="store_true", help="Show browser window")
+    parser.add_argument("--reset-db", action="store_true", help="Clear seen_jobs.db first")
+    parser.add_argument("--concurrency", type=int, default=5, help="Parallel tabs (default: 5)")
     return parser.parse_args()
 
 
-def main():
+async def run():
     args = parse_args()
     keywords = [k.strip().lower() for k in args.skills.split(",") if k.strip()]
 
     if not os.path.exists(args.companies):
-        logging.error(f"Missing {args.companies}. Please create it first.")
+        logging.error(f"Missing {args.companies}")
         return
 
     if args.reset_db and os.path.exists(DB_PATH):
@@ -123,26 +131,27 @@ def main():
 
     companies_df = pd.read_csv(args.companies)
     conn = init_db()
-    new_jobs = []
+    sem = asyncio.Semaphore(args.concurrency)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not args.headed)
-        context = browser.new_context(
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=not args.headed, args=["--disable-http2"])
+        context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         )
-        page = context.new_page()
 
-        for _, row in companies_df.iterrows():
-            company = str(row["company"]).strip()
-            url = str(row["url"]).strip()
-            jobs = scrape_company(page, company, url, keywords)
+        tasks = [
+            scrape_company(sem, context, str(row["company"]).strip(), str(row["url"]).strip(), keywords)
+            for _, row in companies_df.iterrows()
+        ]
+        results = await asyncio.gather(*tasks)
+        await browser.close()
 
-            for job in jobs:
-                if not is_seen(conn, job["url"]):
-                    save_job(conn, job)
-                    new_jobs.append(job)
-
-        browser.close()
+    new_jobs = []
+    for jobs in results:
+        for job in jobs:
+            if not is_seen(conn, job["url"]):
+                save_job(conn, job)
+                new_jobs.append(job)
 
     conn.close()
 
@@ -156,4 +165,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(run())
